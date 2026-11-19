@@ -24,7 +24,7 @@ uint8_t macESP01S[] = {0xF0, 0x24, 0xF9, 0xD1, 0x44, 0x98};
 
 // ================== Ecran OLED ==================
 #define SCREEN_WIDTH  128
-#define SCREEN_HEIGHT  64
+#define SCREEN_HEIGHT  32   // ecran 0,91" du WAVE ROVER : 4 lignes de texte
 #define OLED_ADRESSE 0x3C   // essayer 0x3D si l'ecran reste noir
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 
@@ -363,30 +363,27 @@ void tacheComm(void *param) {
 void moteur_move(uint8_t c[3])
 {
 
-  int8_t GD[2] 
-  GD[0] = (int8_t )c[0] - 127;
-  GD[1] = (int8_t )c[1] - 127;
+  int intensite = (int)c[0] - 127;   // X : virage
+  int direction = (int)c[1] - 127;   // Y : avant / arriere
+  if (abs(intensite) < 10) intensite = 0;   // zone morte : le joystick n'est jamais pile a 127
+  if (abs(direction) < 10) direction = 0;
 
-  if(GD[1] < 0) {
-    digitalWrite(21, LOW);
-    digitalWrite(17, HIGH);   
-    digitalWrite(22, LOW);
-    digitalWrite(23, HIGH);  
+  if (direction < 0) {                      // marche avant
+    int v = -2*direction;                     // vitesse positive
+    digitalWrite(21, LOW);  digitalWrite(17, HIGH);
+    digitalWrite(22, LOW);  digitalWrite(23, HIGH);
+    ledcWrite(25, constrain(v - intensite, 0, 255));
+    ledcWrite(26, constrain(v + intensite, 0, 255));
 
-    ledcWrite(25, GD[1]);
-    ledcWrite(26, 127 - GD[1]);
+  } else if (direction > 0) {               // marche arriere
+    int v = 2*direction;
+    digitalWrite(21, HIGH); digitalWrite(17, LOW);
+    digitalWrite(22, HIGH); digitalWrite(23, LOW);
+    ledcWrite(25, constrain(v - intensite, 0, 255));
+    ledcWrite(26, constrain(v + intensite, 0, 255));
 
-  }else if(c[0] < 50 || c[1] <  50){
-    digitalWrite(21, HIGH);
-    digitalWrite(17, LOW);   
-    digitalWrite(22, HIGH);
-    digitalWrite(23, LOW);   
-
-    ledcWrite(25, 255);
-    ledcWrite(26, 255);
-
-  }else {
-    ledcWrite(25, 0);       // arret
+  } else {                                  // arret
+    ledcWrite(25, 0);
     ledcWrite(26, 0);
   }
 
@@ -483,7 +480,7 @@ void tacheI2C(void *param) {
       esp_now_send(macESP01S, paquet, TAILLE_IMU);
     }
 
-    // 3. Ecran (10 Hz)
+    // 3. Ecran (10 Hz) : X, Y et boutons recus
     if (oledOK && maintenant - tOled >= PERIODE_OLED) {
       tOled = maintenant;
 
@@ -491,21 +488,12 @@ void tacheI2C(void *param) {
       lireCommande(c);
 
       display.clearDisplay();
+      display.setTextSize(1);
       display.setCursor(0, 0);
-      display.println(liaisonActive() ? "Liaison : OK" : "Liaison : PERDUE");
-      display.printf("X:%3u Y:%3u B:%d S:%d\n",
-                     c[IDX_X], c[IDX_Y],
-                     (c[IDX_BTN] >> BIT_BTN) & 1,
-                     (c[IDX_BTN] >> BIT_SW)  & 1);
-      if (imuOK) {
-        display.printf("Roulis  : %4d deg\n", (int)roundf(roulis));
-        display.printf("Tangage : %4d deg\n", (int)roundf(tangage));
-      } else {
-        display.println("IMU absente");
-        display.println();
-      }
-      display.printf("Paquets : %u\n", nbCmdRecues);
-      display.println(alerte ? "OBSTACLE !" : "Voie libre");
+      display.printf("X   : %3u\n", c[IDX_X]);
+      display.printf("Y   : %3u\n", c[IDX_Y]);
+      display.printf("BTN : %d\n", (c[IDX_BTN] >> BIT_BTN) & 1);
+      display.printf("SW  : %d\n", (c[IDX_BTN] >> BIT_SW)  & 1);
       display.display();
     }
 
