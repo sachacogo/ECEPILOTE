@@ -16,7 +16,7 @@ const char* AP_PASS = "rover1234";
 uint8_t macESP01S[] = {0xF0, 0x24, 0xF9, 0xD1, 0x44, 0x98};
 
 // ================== Broches ==================
-#define LIDAR_RX      16
+#define LIDAR_RX      27
 #define LED_ALERTE     4    // obstacle proche detecte par le LiDAR
 #define LED_CMD        2    // allumee si le bouton ou le SW est appuye
 #define I2C_SDA       32   // bus partage : OLED + MPU6050
@@ -87,7 +87,7 @@ volatile bool espNowPret = false;    // mis a vrai par tacheComm une fois ESP-NO
 
 portMUX_TYPE verrou    = portMUX_INITIALIZER_UNLOCKED;   // carte LiDAR
 portMUX_TYPE verrouCmd = portMUX_INITIALIZER_UNLOCKED;   // commandes ESP-01S
-const int secteursAvant[3] = {7, 0, 1};
+const int secteursAvant[2] = {6, 5};
 
 uint16_t lsbMsb(uint8_t *b, int i) {
   return (b[i + 1] << 8) | b[i];
@@ -192,15 +192,31 @@ void mettreAJourAngles(float dt, bool initialiser) {
 
 void evaluerAlerte() {
   uint16_t minAvant = SANS_MESURE;
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 2; i++) {
     uint16_t d = secteurStable[secteursAvant[i]]; //secteurAvant donne les indices des 3 secteurs avant et secteurStable donne la valeur (distance) pour chacun
     if (d < minAvant) minAvant = d; //on prend la valeur la plus faible en distance des 3 secteurs et on l'associe à la variable minAvant
   }
-  if (!alerte && minAvant < SEUIL_ALERTE)      alerte = true; //si la distance est trop faible et que l'alerte n'est pas encore sonnée alors on sonne
+  if (!alerte && minAvant < SEUIL_ALERTE) {
+    alerte = true; //si la distance est trop faible et que l'alerte n'est pas encore sonnée alors on sonne
+      arretUrgence();
+  }     
   else if (alerte && minAvant > SEUIL_SORTIE)  alerte = false; //si l'alerte est sonnée mais que on est plus en seuil de danger alors on stop l'alerte
 
   digitalWrite(LED_ALERTE, alerte ? HIGH : LOW); //led allumée si allerte est à 1
+    // DEBUG : a retirer une fois les secteurs regles
+  static uint8_t nbTours = 0;
+  if (++nbTours >= 5) {                 // 1 tour sur 5 : 2 affichages par seconde
+    nbTours = 0;
+    Serial.print("Secteurs (mm) :");
+    for (int i = 0; i < NB_SECTEURS; i++) Serial.printf(" %d:%u", i, secteurStable[i]);
+    Serial.printf(" | min avant = %u | alerte = %d\n", minAvant, alerte);
+  }
 }
+void arretUrgence(){
+  ledcWrite(25, 0);       // arret
+  ledcWrite(26, 0);
+}
+
 
 void traiterTrame() {
   uint16_t startAngle = lsbMsb(bufLidar, 4); // le LIDAR envoie une trame de 47 octets (), 5/6eme octets représentent l'angle de base
@@ -362,11 +378,16 @@ void tacheComm(void *param) {
 // si l'ESP-01S ne donne plus de nouvelles pendant TIMEOUT_CMD ms.
 void moteur_move(uint8_t c[3])
 {
-
-  int intensite = (int)c[0] - 127;   // X : virage
-  int direction = (int)c[1] - 127;   // Y : avant / arriere
-  if (abs(intensite) < 10) intensite = 0;   // zone morte : le joystick n'est jamais pile a 127
+  int intensite = (int)c[IDX_X] - 127;   // X : virage
+  int direction = (int)c[IDX_Y] - 127;   // Y : avant (< 0) / arriere (> 0)
+  if (abs(intensite) < 10) intensite = 0;   // zone morte
   if (abs(direction) < 10) direction = 0;
+
+  // Priorite LiDAR : obstacle devant et on veut avancer -> stop. Reculer reste possible.
+  if (alerte && direction < 0) {
+    arretUrgence();
+    return;
+  }
 
   if (direction < 0) {                      // marche avant
     int v = -2*direction;                     // vitesse positive
@@ -408,6 +429,7 @@ void tacheCmd(void *param) {
       recu[IDX_Y]   = 127;
       recu[IDX_BTN] = 0;
       portEXIT_CRITICAL(&verrouCmd);
+       arretUrgence();   // plus de paquets -> PWM a 0
       digitalWrite(LED_CMD, LOW);
       Serial.println("Liaison ESP-01S perdue : commandes au neutre");
     }
