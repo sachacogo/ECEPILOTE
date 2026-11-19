@@ -8,7 +8,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 
 const int VRx = A0;   // axe X du joystick
 const int VRy = A1;   // axe Y du joystick
-const int SW  = 6;    // clic du joystick
+const int SW  = 4;    // clic du joystick
 const int BTN = 8;    // bouton
 
 #define MARQUEUR    0xFF
@@ -39,6 +39,7 @@ void setup() {
 }
 
 void loop() {
+  
   while (Serial.available() >= TAILLE_IMU + 1) { //vérfie qu'on a bien traité les octets reçus
     if (Serial.read() != MARQUEUR) continue;   // pas un debut de trame : octet jete
     roulis  = (int)Serial.read() - 127;        // decodage : octet -> degres
