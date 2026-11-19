@@ -19,8 +19,8 @@ uint8_t macESP01S[] = {0xF0, 0x24, 0xF9, 0xD1, 0x44, 0x98};
 #define LIDAR_RX      16
 #define LED_ALERTE     4    // obstacle proche detecte par le LiDAR
 #define LED_CMD        2    // allumee si le bouton ou le SW est appuye
-#define I2C_SDA       21    // bus partage : OLED + MPU6050
-#define I2C_SCL       22
+#define I2C_SDA       32   // bus partage : OLED + MPU6050
+#define I2C_SCL       33
 
 // ================== Ecran OLED ==================
 #define SCREEN_WIDTH  128
@@ -337,8 +337,8 @@ void tacheComm(void *param) {
     trame[0] = 'L'; trame[1] = 'D'; trame[2] = 'A'; trame[3] = 'R'; //signature 
     trame[4] = alerte ? 0x01 : 0x00; //est-ce que on est trop proche d'un mur ! ???
     trame[5] = 0; //on utilise pas
-    trame[6] = sequence & 0xFF; //8 premiers octets de sequences
-    trame[7] = sequence >> 8; // 8 derniers octets de séquence
+    trame[6] = sequence & 0xFF; //8 premiers bits de sequences
+    trame[7] = sequence >> 8; // 8 derniers bits de séquence
 
     for (int i = 0; i < NB_DEGRES; i++) { //on rempli toutes la partie donnée avec le tableau copie
       trame[8 + i * 2]     = copie[i] & 0xFF;
@@ -360,6 +360,40 @@ void tacheComm(void *param) {
 
 // Affiche les commandes quand elles changent, et remet tout au neutre
 // si l'ESP-01S ne donne plus de nouvelles pendant TIMEOUT_CMD ms.
+void moteur_move(uint8_t c[3])
+{
+
+  int8_t GD[2] 
+  GD[0] = (int8_t )c[0] - 127;
+  GD[1] = (int8_t )c[1] - 127;
+
+  if(GD[1] < 0) {
+    digitalWrite(21, LOW);
+    digitalWrite(17, HIGH);   
+    digitalWrite(22, LOW);
+    digitalWrite(23, HIGH);  
+
+    ledcWrite(25, GD[1]);
+    ledcWrite(26, 127 - GD[1]);
+
+  }else if(c[0] < 50 || c[1] <  50){
+    digitalWrite(21, HIGH);
+    digitalWrite(17, LOW);   
+    digitalWrite(22, HIGH);
+    digitalWrite(23, LOW);   
+
+    ledcWrite(25, 255);
+    ledcWrite(26, 255);
+
+  }else {
+    ledcWrite(25, 0);       // arret
+    ledcWrite(26, 0);
+  }
+
+
+
+}
+
 void tacheCmd(void *param) {
   Serial.printf("Tache CMD sur coeur %d\n", xPortGetCoreID());
 
@@ -390,6 +424,7 @@ void tacheCmd(void *param) {
 
       uint8_t c[TAILLE_CMD];
       lireCommande(c);
+      moteur_move(c);
       if (c[IDX_X] != precedent[IDX_X] || c[IDX_Y] != precedent[IDX_Y] || c[IDX_BTN] != precedent[IDX_BTN]) {
         Serial.printf("X=%3u Y=%3u | BTN=%d SW=%d\n",
                       c[IDX_X], c[IDX_Y],
@@ -492,10 +527,22 @@ void setup() {
   viderTampon(degreEnCours, NB_DEGRES);
   viderTampon(degrePartage, NB_DEGRES);
 
-  xTaskCreatePinnedToCore(tacheLidar, "lidar", 4096, NULL, 2, NULL, 1); 
+  xTaskCreatePinnedToCore(tacheLidar, "lidar", 4096, NULL, 2, NULL, 0); 
   xTaskCreatePinnedToCore(tacheComm,  "comm",  8192, NULL, 1, NULL, 0);
   xTaskCreatePinnedToCore(tacheCmd,   "cmd",   4096, NULL, 1, NULL, 0);
   xTaskCreatePinnedToCore(tacheI2C,   "i2c",   4096, NULL, 1, NULL, 0);
+
+//droite
+  pinMode(21, OUTPUT);
+  pinMode(17, OUTPUT);
+//gauche
+  pinMode(22, OUTPUT);
+  pinMode(23, OUTPUT);
+
+//canaux pwm pour les 2 moteurs (1 moteurs par côté)
+  ledcAttach(25, 100000, 8); //droite
+  ledcAttach(26, 100000, 8); //gauche 
+
 
   //1 TICK = 1 MS
 }
