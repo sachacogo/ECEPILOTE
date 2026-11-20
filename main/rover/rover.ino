@@ -53,7 +53,8 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 #define INTENSITE_MIN  20
 #define SANS_MESURE 65535
 #define TIMEOUT_CMD   500   // ms sans message de l'ESP-01S -> commandes au neutre
-
+#define ANGLE_AVANT   270  
+#define DEMI_CONE      20   
 // Trame recue : [x, y, boutons]
 #define TAILLE_CMD  3
 #define IDX_X       0   // 0-254, ~127 au centre
@@ -114,23 +115,24 @@ bool liaisonActive() {
 
 void evaluerAlerte() {
   uint16_t minAvant = SANS_MESURE;
-  for (int i = 0; i < 2; i++) {
-    uint16_t d = secteurStable[secteursAvant[i]]; //secteurAvant donne les indices des 3 secteurs avant et secteurStable donne la valeur (distance) pour chacun
-    if (d < minAvant) minAvant = d; //on prend la valeur la plus faible en distance des 3 secteurs et on l'associe à la variable minAvant
-  }
-  if (!alerte && minAvant < SEUIL_ALERTE) {
-    alerte = true; //si la distance est trop faible et que l'alerte n'est pas encore sonnée alors on sonne
-      arretUrgence();
-  }     
-  else if (alerte && minAvant > SEUIL_SORTIE)  alerte = false; //si l'alerte est sonnée mais que on est plus en seuil de danger alors on stop l'alerte
+  for (int k = -DEMI_CONE; k <= DEMI_CONE; k++) {
+    int a = (ANGLE_AVANT + k + 360) % 360;   // gere le passage 359 -> 0
+    if (degrePartage[a] < minAvant) minAvant = degrePartage[a];
+  }                                          // <- fin du for : minAvant est le minimum de tout le cone
 
-  digitalWrite(LED_ALERTE, alerte ? HIGH : LOW); //led allumée si allerte est à 1
+  if (!alerte && minAvant < SEUIL_ALERTE) {
+    alerte = true;      // obstacle trop proche : on declenche l'alerte
+    arretUrgence();
+  }
+  else if (alerte && minAvant > SEUIL_SORTIE) alerte = false;   // obstacle eloigne : fin de l'alerte
+
+  digitalWrite(LED_ALERTE, alerte ? HIGH : LOW);   // LED allumee si alerte
 }
-void arretUrgence(){
+
+void arretUrgence() {
   ledcWrite(25, 0);       // arret
   ledcWrite(26, 0);
 }
-
 
 void traiterTrame() {
   uint16_t startAngle = lsbMsb(bufLidar, 4); // le LIDAR envoie une trame de 47 octets (), 5/6eme octets représentent l'angle de base
