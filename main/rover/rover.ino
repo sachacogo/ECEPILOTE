@@ -44,7 +44,6 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 
 // ================== Parametres ==================
 #define PACKET_LEN     47
-#define NB_SECTEURS     8
 #define NB_DEGRES     360
 #define TAILLE_TRAME  (8 + NB_DEGRES * 2)
 #define PORT_GUI     8888
@@ -53,8 +52,9 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 #define INTENSITE_MIN  20
 #define SANS_MESURE 65535
 #define TIMEOUT_CMD   500   // ms sans message de l'ESP-01S -> commandes au neutre
-#define ANGLE_AVANT   270  
-#define DEMI_CONE      20   
+#define ANGLE_AVANT   270   // direction de l'avant du rover dans le repere du LiDAR (degres)
+#define DEMI_CONE      20   // cone surveille : ANGLE_AVANT +/- 20 degres
+
 // Trame recue : [x, y, boutons]
 #define TAILLE_CMD  3
 #define IDX_X       0   // 0-254, ~127 au centre
@@ -71,10 +71,8 @@ int idx = 0;
 uint16_t anglePrecedent = 0;
 uint16_t sequence = 0;
 
-uint16_t secteurEnCours[NB_SECTEURS];
-uint16_t degreEnCours[NB_DEGRES];
-uint16_t secteurStable[NB_SECTEURS];
-uint16_t degrePartage[NB_DEGRES];
+uint16_t degreEnCours[NB_DEGRES];   // tour en cours de remplissage (tache LiDAR uniquement)
+uint16_t degrePartage[NB_DEGRES];   // dernier tour complet (lu par tacheComm -> GUI)
 volatile bool alerte = false;
 
 // Commandes : ecrites par le callback ESP-NOW, lues par tacheCmd et tacheI2C
@@ -87,7 +85,6 @@ volatile bool espNowPret = false;    // mis a vrai par tacheComm une fois ESP-NO
 
 portMUX_TYPE verrou    = portMUX_INITIALIZER_UNLOCKED;   // carte LiDAR
 portMUX_TYPE verrouCmd = portMUX_INITIALIZER_UNLOCKED;   // commandes ESP-01S
-const int secteursAvant[2] = {6, 5};
 
 uint16_t lsbMsb(uint8_t *b, int i) {
   return (b[i + 1] << 8) | b[i];
@@ -139,14 +136,11 @@ void traiterTrame() {
   uint16_t endAngle   = lsbMsb(bufLidar, 42); //pareil pour l'angle final mais sur les octets 43/44
 
   if (startAngle < anglePrecedent) { //fin d'un tour de lidar (quand on repasse à 0, le startAngle -> le premier angle de chaque trame, redevient plus petit que l'angle d'avant)
-    memcpy(secteurStable, secteurEnCours, sizeof(secteurEnCours));//on copie le content de secteurEnCours vers SecteurStable
-
     portENTER_CRITICAL(&verrou); //on bloque le verrou pour assurer que sur l'autre coeur, on ne touche pas à une partie de code qui doit attendre 
     memcpy(degrePartage, degreEnCours, sizeof(degreEnCours)); //copie dans degrePartage de degreEnCours
     portEXIT_CRITICAL(&verrou); // fin du bloquage
 
-    viderTampon(secteurEnCours, NB_SECTEURS); //on remet que des 1 dans les tampons 
-    viderTampon(degreEnCours, NB_DEGRES);
+    viderTampon(degreEnCours, NB_DEGRES); //on remet le tampon a SANS_MESURE pour le tour suivant
     evaluerAlerte(); //led ou pas led
   }
   anglePrecedent = startAngle; //on associe chaque angle à l'angle d'avant pour ensuite savoir quand est-ce qu'on a fait un tour complet
@@ -171,10 +165,7 @@ void traiterTrame() {
     uint8_t  inten = bufLidar[8 + i * 3]; //on prend le 3eme octets de chaque mesure dans la variable inten
     if (dist == 0 || inten < INTENSITE_MIN) continue; //si une mesure est problématique : on skip et on passe au i suivant
 
-    float angle = ((startAngle + step * i) % 36000) / 100.0; //on associe chaque step à un angle 
-
-    int s = (int)(angle / (360.0 / NB_SECTEURS)) % NB_SECTEURS; //dans quel secteur tombe chaque mesure (rappel les secteur c'est 45°) (on regarde la partie entière et c'est le secteur)
-    if (dist < secteurEnCours[s]) secteurEnCours[s] = dist; //on ne garde que la valeur la plus proche de chaque secteur (utile par exemple pour l'alarme)
+    float angle = ((startAngle + step * i) % 36000) / 100.0; //on associe chaque step à un angle
 
     int d = (int)angle % NB_DEGRES; //on ne garde que la partie entière de chaque angle
     if (dist < degreEnCours[d]) degreEnCours[d] = dist; //si 2 mesures tombent sur le même angle, on ne garde que le plus petit
@@ -294,8 +285,8 @@ void tacheComm(void *param) {
   }
 }
 
-// Affiche les commandes quand elles changent, et remet tout au neutre
-// si l'ESP-01S ne donne plus de nouvelles pendant TIMEOUT_CMD ms.
+// Convertit la commande joystick en sens + PWM pour les 2 cotes du rover.
+// L'alerte LiDAR est prioritaire : on bloque la marche avant, la marche arriere reste possible.
 void moteur_move(uint8_t c[3])
 {
   int intensite = (int)c[IDX_X] - 127;   // X : virage
@@ -332,6 +323,8 @@ void moteur_move(uint8_t c[3])
 
 }
 
+// Applique les commandes quand elles arrivent, et remet tout au neutre
+// si l'ESP-01S ne donne plus de nouvelles pendant TIMEOUT_CMD ms.
 void tacheCmd(void *param) {
   Serial.printf("Tache CMD sur coeur %d\n", xPortGetCoreID());
 
@@ -421,7 +414,6 @@ void tacheI2C(void *param) {
       // Rover a l'arret (memes conditions que moteur_move) -> on remet la vitesse a 0
       uint8_t c[TAILLE_CMD];
       lireCommande(c);
-      int dx = (int)c[IDX_X] - 127;
       int dy = (int)c[IDX_Y] - 127;
       bool arret = !liaisonActive()
                 || abs(dy) < 10                    // meme zone morte que moteur_move : Y au centre = moteurs coupes
@@ -469,14 +461,19 @@ void setup() {
   digitalWrite(LED_ALERTE, LOW);
   digitalWrite(LED_CMD, LOW);
 
-  viderTampon(secteurEnCours, NB_SECTEURS);
-  viderTampon(secteurStable, NB_SECTEURS);
   viderTampon(degreEnCours, NB_DEGRES);
   viderTampon(degrePartage, NB_DEGRES);
 
+  // Moteurs initialises AVANT de lancer les taches (la tache LiDAR peut appeler arretUrgence())
+  //droite
+  pinMode(21, OUTPUT);
+  pinMode(17, OUTPUT);
+  //gauche
+  pinMode(22, OUTPUT);
+  pinMode(23, OUTPUT);
   //canaux pwm pour les 2 moteurs (1 moteurs par côté)
   ledcAttach(25, 100000, 8); //droite
-  ledcAttach(26, 100000, 8); //gauche 
+  ledcAttach(26, 100000, 8); //gauche
 
   pinMode(5, OUTPUT);
   digitalWrite(5, HIGH);
@@ -487,14 +484,6 @@ void setup() {
   xTaskCreatePinnedToCore(tacheComm,  "comm",  8192, NULL, 1, NULL, 0);
   xTaskCreatePinnedToCore(tacheCmd,   "cmd",   4096, NULL, 1, NULL, 0);
   xTaskCreatePinnedToCore(tacheI2C,   "i2c",   4096, NULL, 1, NULL, 0);
-
-//droite
-  pinMode(21, OUTPUT);
-  pinMode(17, OUTPUT);
-//gauche
-  pinMode(22, OUTPUT);
-  pinMode(23, OUTPUT);
-
 
   //1 TICK = 1 MS
 }
