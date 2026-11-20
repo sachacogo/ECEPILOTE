@@ -6,6 +6,18 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <math.h>
+#include "IMU.h"
+
+EulerAngles angleIMU;
+IMU_ST_SENSOR_DATA_FLOAT gyro;
+IMU_ST_SENSOR_DATA_FLOAT accel; //le seul qui nous intéresse 
+IMU_ST_SENSOR_DATA magn;
+
+float vitesse = 0;      // m/s
+float biaisX  = 0;      // valeur de accel.X au repos (mg)
+#define SENS_X  1       
+
+volatile float rssiMoy = 0;   // RSSI lisse, en dBm
 
 // ================== Reseau ==================
 const char* AP_SSID = "ECEPILOT";
@@ -19,7 +31,7 @@ uint8_t macESP01S[] = {0xF0, 0x24, 0xF9, 0xD1, 0x44, 0x98};
 #define LIDAR_RX      27
 #define LED_ALERTE     4    // obstacle proche detecte par le LiDAR
 #define LED_CMD        2    // allumee si le bouton ou le SW est appuye
-#define I2C_SDA       32   // bus partage : OLED + MPU6050
+#define I2C_SDA       32   // bus I2C de la carte : OLED
 #define I2C_SCL       33
 
 // ================== Ecran OLED ==================
@@ -28,12 +40,7 @@ uint8_t macESP01S[] = {0xF0, 0x24, 0xF9, 0xD1, 0x44, 0x98};
 #define OLED_ADRESSE 0x3C   // essayer 0x3D si l'ecran reste noir
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 
-// ================== IMU MPU6050 ==================
-#define MPU_ADRESSE   0x68
-#define PERIODE_IMU     10   // ms : lecture IMU a 100 Hz
-#define PERIODE_ENVOI   50   // ms : envoi des angles a 20 Hz
 #define PERIODE_OLED   100   // ms : ecran a 10 Hz
-#define ALPHA         0.98   // filtre complementaire : part du gyroscope
 
 // ================== Parametres ==================
 #define PACKET_LEN     47
@@ -55,9 +62,6 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 #define BIT_BTN     0   // bit 0 = bouton
 #define BIT_SW      1   // bit 1 = SW du joystick
 
-// Trame envoyee : [roulis, tangage], chaque angle code sur 1 a 253
-#define TAILLE_IMU  2
-
 HardwareSerial lidarSerial(2);
 WiFiUDP udp;
 
@@ -77,11 +81,6 @@ volatile uint8_t recu[TAILLE_CMD] = {127, 127, 0};   // joystick au centre par d
 volatile uint32_t dernierMessage = 0;                // millis() du dernier paquet valide
 volatile bool cmdNouvelle = false;
 volatile uint32_t nbCmdRecues = 0;
-
-// IMU : utilisees uniquement dans tacheI2C
-bool imuOK = false;
-float roulis = 0, tangage = 0;       // en degres
-float biaisGx = 0, biaisGy = 0;      // derive du gyroscope au repos
 
 volatile bool espNowPret = false;    // mis a vrai par tacheComm une fois ESP-NOW pret
 
@@ -113,83 +112,6 @@ bool liaisonActive() {
   return (nbCmdRecues > 0) && (millis() - dernier < TIMEOUT_CMD);
 }
 
-// Angle en degres -> octet de 1 a 253 (jamais 0xFF, reserve au marqueur)
-uint8_t encoderAngle(float angle) {
-  int v = (int)roundf(angle);
-  if (v < -126) v = -126;
-  if (v >  126) v =  126;
-  return (uint8_t)(v + 127);
-}
-
-bool mpuEcrire(uint8_t registre, uint8_t valeur) {
-  Wire.beginTransmission(MPU_ADRESSE);
-  Wire.write(registre);
-  Wire.write(valeur);
-  return Wire.endTransmission() == 0;
-}
-
-// Lit les 14 octets a partir du registre 0x3B : accel XYZ, temperature, gyro XYZ
-bool mpuLire(int16_t &ax, int16_t &ay, int16_t &az,
-             int16_t &gx, int16_t &gy, int16_t &gz) {
-  Wire.beginTransmission(MPU_ADRESSE);
-  Wire.write(0x3B);                                   // ACCEL_XOUT_H
-  if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom(MPU_ADRESSE, 14) != 14) return false;
-
-  uint8_t b[14];
-  for (int i = 0; i < 14; i++) b[i] = Wire.read();
-
-  // Le MPU6050 envoie l'octet de poids FORT en premier (inverse du LiDAR)
-  ax = (b[0]  << 8) | b[1];
-  ay = (b[2]  << 8) | b[3];
-  az = (b[4]  << 8) | b[5];
-  // b[6], b[7] : temperature, ignoree
-  gx = (b[8]  << 8) | b[9];
-  gy = (b[10] << 8) | b[11];
-  gz = (b[12] << 8) | b[13];
-  return true;
-}
-
-// Mesure la derive du gyroscope au repos (le rover ne doit pas bouger)
-void calibrerGyro() {
-  long sommeX = 0, sommeY = 0;
-  int n = 0;
-  for (int i = 0; i < 200; i++) {
-    int16_t ax, ay, az, gx, gy, gz;
-    if (mpuLire(ax, ay, az, gx, gy, gz)) {
-      sommeX += gx;
-      sommeY += gy;
-      n++;
-    }
-    vTaskDelay(pdMS_TO_TICKS(5));
-  }
-  if (n > 0) {
-    biaisGx = sommeX / (float)n;
-    biaisGy = sommeY / (float)n;
-  }
-}
-
-// Filtre complementaire : gyroscope (precis a court terme) + accelerometre (stable a long terme)
-void mettreAJourAngles(float dt, bool initialiser) {
-  int16_t ax, ay, az, gx, gy, gz;
-  if (!mpuLire(ax, ay, az, gx, gy, gz)) return;
-
-  float roulisAcc  = atan2f(ay, az) * 180.0 / PI;
-  float tangageAcc = atan2f(-ax, sqrtf((float)ay * ay + (float)az * az)) * 180.0 / PI;
-
-  if (initialiser) {                   // premier calcul : on part de l'accelerometre
-    roulis  = roulisAcc;
-    tangage = tangageAcc;
-    return;
-  }
-
-  float vitesseX = (gx - biaisGx) / 131.0;   // degres/s (gamme +-250 deg/s par defaut)
-  float vitesseY = (gy - biaisGy) / 131.0;
-
-  roulis  = ALPHA * (roulis  + vitesseX * dt) + (1 - ALPHA) * roulisAcc;
-  tangage = ALPHA * (tangage + vitesseY * dt) + (1 - ALPHA) * tangageAcc;
-}
-
 void evaluerAlerte() {
   uint16_t minAvant = SANS_MESURE;
   for (int i = 0; i < 2; i++) {
@@ -203,14 +125,6 @@ void evaluerAlerte() {
   else if (alerte && minAvant > SEUIL_SORTIE)  alerte = false; //si l'alerte est sonnée mais que on est plus en seuil de danger alors on stop l'alerte
 
   digitalWrite(LED_ALERTE, alerte ? HIGH : LOW); //led allumée si allerte est à 1
-    // DEBUG : a retirer une fois les secteurs regles
-  static uint8_t nbTours = 0;
-  if (++nbTours >= 5) {                 // 1 tour sur 5 : 2 affichages par seconde
-    nbTours = 0;
-    Serial.print("Secteurs (mm) :");
-    for (int i = 0; i < NB_SECTEURS; i++) Serial.printf(" %d:%u", i, secteurStable[i]);
-    Serial.printf(" | min avant = %u | alerte = %d\n", minAvant, alerte);
-  }
 }
 void arretUrgence(){
   ledcWrite(25, 0);       // arret
@@ -270,6 +184,10 @@ void traiterTrame() {
 void reception(const esp_now_recv_info_t *info,
                const uint8_t *donnees, int taille) {
   if (taille != TAILLE_CMD) return;   // paquet inattendu : ignore
+  int8_t rssi = info->rx_ctrl->rssi;
+
+  if (nbCmdRecues == 0) rssiMoy = rssi;                 // 1er paquet : on part de la vraie valeur, pas de 0
+  else                  rssiMoy = rssiMoy * 0.875f + rssi * 0.125f;   // = (7 x ancien + nouveau) / 8
 
   uint32_t maintenant = millis();
 
@@ -325,7 +243,7 @@ void tacheComm(void *param) {
   } else {
     esp_now_register_recv_cb(reception);//on dit que reception sera notre callback
 
-    // Ajout de l'ESP-01S comme destinataire (pour lui envoyer les angles)
+    // Ajout de l'ESP-01S comme pair ESP-NOW (utile si on lui renvoie des donnees plus tard)
     esp_now_peer_info_t pair = {};
     memcpy(pair.peer_addr, macESP01S, 6); //on copie l'adresse mac de l'esp01s
     pair.channel = CANAL; //canal 1
@@ -335,7 +253,7 @@ void tacheComm(void *param) {
       Serial.println("Erreur ajout ESP-01S comme pair");
     } else {
       espNowPret = true; //flag pour dire que on a réussi la connexion 
-      Serial.println("ESP-NOW pret (reception joystick + envoi IMU).");
+      Serial.println("ESP-NOW pret (reception joystick).");
     }
   }
 
@@ -463,6 +381,19 @@ void tacheI2C(void *param) {
   Wire.begin(I2C_SDA, I2C_SCL);
   Wire.setClock(400000);                           // I2C rapide
 
+  imuInit();
+
+  // Calibration : rover immobile, on mesure la valeur de X au repos pendant 1 s
+  Serial.println("Calibration IMU : ne pas bouger le rover...");
+  float somme = 0;
+  for (int i = 0; i < 100; i++) {
+    imuDataGet(&angleIMU, &gyro, &accel, &magn);
+    somme += accel.X;
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  biaisX = somme / 100;
+  Serial.printf("Biais X = %.1f mg\n", biaisX);
+
   bool oledOK = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADRESSE);
   if (!oledOK) {
     Serial.println("OLED introuvable");
@@ -471,38 +402,43 @@ void tacheI2C(void *param) {
     display.setTextColor(SSD1306_WHITE);
   }
 
-  imuOK = mpuEcrire(0x6B, 0x00);                   // PWR_MGMT_1 = 0 : reveille le MPU6050
-  if (imuOK) {
-    Serial.println("MPU6050 detecte, calibration : ne pas bouger le rover...");
-    calibrerGyro();
-    mettreAJourAngles(0, true);
-    Serial.println("Calibration terminee.");
-  } else {
-    Serial.println("MPU6050 introuvable");
-  }
-
-  uint32_t tIMU = millis(), tEnvoi = 0, tOled = 0;
+  uint32_t tOled = 0, tIMU = millis();             // tIMU part de maintenant : pas de dt geant au 1er tour
 
   for (;;) {
     uint32_t maintenant = millis();
 
-    // 1. Lecture IMU (100 Hz)
-    if (imuOK && maintenant - tIMU >= PERIODE_IMU) {
-      float dt = (maintenant - tIMU) / 1000.0;     // temps reel ecoule, en secondes
+    // Lecture IMU + calcul de la vitesse (100 Hz)
+    if (maintenant - tIMU >= 10) {
+      float dt = (maintenant - tIMU) / 1000.0;     // secondes
       tIMU = maintenant;
-      mettreAJourAngles(dt, false);
+      imuDataGet(&angleIMU, &gyro, &accel, &magn);
+
+      float aX = SENS_X * (accel.X - biaisX) * 9.807f / 1000.0f;   // m/s²
+      vitesse += aX * dt;
+
+      // Rover a l'arret (memes conditions que moteur_move) -> on remet la vitesse a 0
+      uint8_t c[TAILLE_CMD];
+      lireCommande(c);
+      int dx = (int)c[IDX_X] - 127;
+      int dy = (int)c[IDX_Y] - 127;
+      bool arret = !liaisonActive()
+                || abs(dy) < 10                    // meme zone morte que moteur_move : Y au centre = moteurs coupes
+                || (alerte && dy < -10);
+      if (arret) vitesse = 0;
+
+      // Envoi de la vitesse a la telecommande (10 Hz)
+      static uint32_t tEnvoi = 0;
+      if (espNowPret && maintenant - tEnvoi >= 100) {
+        tEnvoi = maintenant;
+        uint8_t trame[3];
+        trame[0] = constrain((int)(vitesse * 100) + 127, 0, 254);   // vitesse
+        trame[1] = constrain(-(int)lroundf(rssiMoy), 0, 254);      // -58 dBm -> 58
+        trame[2] = alerte ? 1 : 0;                                 // drapeaux
+        esp_now_send(macESP01S, trame, 3);
+      }
     }
 
-    // 2. Envoi des angles a l'ESP-01S (20 Hz)
-    if (imuOK && espNowPret && maintenant - tEnvoi >= PERIODE_ENVOI) {
-      tEnvoi = maintenant;
-      uint8_t paquet[TAILLE_IMU];
-      paquet[0] = encoderAngle(roulis);
-      paquet[1] = encoderAngle(tangage);
-      esp_now_send(macESP01S, paquet, TAILLE_IMU);
-    }
-
-    // 3. Ecran (10 Hz) : X, Y et boutons recus
+    // Ecran (10 Hz)
     if (oledOK && maintenant - tOled >= PERIODE_OLED) {
       tOled = maintenant;
 
@@ -512,10 +448,9 @@ void tacheI2C(void *param) {
       display.clearDisplay();
       display.setTextSize(1);
       display.setCursor(0, 0);
-      display.printf("X   : %3u\n", c[IDX_X]);
-      display.printf("Y   : %3u\n", c[IDX_Y]);
-      display.printf("BTN : %d\n", (c[IDX_BTN] >> BIT_BTN) & 1);
-      display.printf("SW  : %d\n", (c[IDX_BTN] >> BIT_SW)  & 1);
+      display.printf("X:%3u  Y:%3u\n", c[IDX_X], c[IDX_Y]);
+      display.printf("BTN:%d  SW:%d\n", (c[IDX_BTN] >> BIT_BTN) & 1, (c[IDX_BTN] >> BIT_SW) & 1);
+      display.printf("V : %d cm/s\n", (int)(vitesse * 100));
       display.display();
     }
 
@@ -537,7 +472,16 @@ void setup() {
   viderTampon(degreEnCours, NB_DEGRES);
   viderTampon(degrePartage, NB_DEGRES);
 
-  xTaskCreatePinnedToCore(tacheLidar, "lidar", 4096, NULL, 2, NULL, 0); 
+  //canaux pwm pour les 2 moteurs (1 moteurs par côté)
+  ledcAttach(25, 100000, 8); //droite
+  ledcAttach(26, 100000, 8); //gauche 
+
+  pinMode(5, OUTPUT);
+  digitalWrite(5, HIGH);
+  delay(500);
+  digitalWrite(5, LOW);
+
+  xTaskCreatePinnedToCore(tacheLidar, "lidar", 4096, NULL, 2, NULL, 1); 
   xTaskCreatePinnedToCore(tacheComm,  "comm",  8192, NULL, 1, NULL, 0);
   xTaskCreatePinnedToCore(tacheCmd,   "cmd",   4096, NULL, 1, NULL, 0);
   xTaskCreatePinnedToCore(tacheI2C,   "i2c",   4096, NULL, 1, NULL, 0);
@@ -548,10 +492,6 @@ void setup() {
 //gauche
   pinMode(22, OUTPUT);
   pinMode(23, OUTPUT);
-
-//canaux pwm pour les 2 moteurs (1 moteurs par côté)
-  ledcAttach(25, 100000, 8); //droite
-  ledcAttach(26, 100000, 8); //gauche 
 
 
   //1 TICK = 1 MS
