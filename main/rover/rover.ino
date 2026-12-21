@@ -15,13 +15,28 @@ IMU_ST_SENSOR_DATA magn;
 
 float vitesse = 0;      // m/s
 float biaisX  = 0;      // valeur de accel.X au repos (mg)
-#define SENS_X  1       
+#define SENS_X  1
+
+// ================== Virage au gyroscope (boutons de la telecommande) ==================
+#define BIT_BTN1   2    // bit 2 = BTN1 -> 90 deg a droite
+#define BIT_BTN2   3    // bit 3 = BTN2 -> 90 deg a gauche
+#define BIT_BTN3   4    // bit 4 = BTN3 -> 180 deg (a droite)
+#define BIT_SECU   0    // bit 0 = BTN0 -> active / desactive la securite LiDAR
+#define SENS_Z    -1    // A REGLER : capGyro doit AUGMENTER quand on tourne le rover a droite (sinon mettre +1)
+#define TOLERANCE_VIRAGE  3.0f   // deg : on s'arrete a 3 deg de la cible
+#define RALENTI_VIRAGE   30.0f   // deg : en dessous, on ralentit pour limiter le depassement
+#define PWM_VIRAGE_MAX    200    // puissance du pivot loin de la cible (0-255)
+#define PWM_VIRAGE_MIN    110    // puissance minimale : en dessous, les roues ne glissent plus
+#define TIMEOUT_VIRAGE   3000    // ms : securite si le rover est bloque
+
+float biaisGZ = 0;                  // valeur de gyro.Z au repos (deg/s)
+volatile float capGyro = 0;         // angle cumule depuis le demarrage (deg), positif vers la droite
+volatile bool virageEnCours = false; // vrai pendant un virage : le joystick ne pilote plus les moteurs
 
 volatile float rssiMoy = 0;   // RSSI lisse, en dBm
 
 // ================== Reseau ==================
-const char* AP_SSID = "ECEPILOT";
-const char* AP_PASS = "rover1234";
+#include "secrets.h"   // AP_SSID et AP_PASS : copier secrets.example.h en secrets.h
 #define CANAL          1     // identique a l'ESP-01S
 
 // MAC STA de l'ESP-01S (A REMPLACER par celle affichee par le mini-programme)
@@ -47,8 +62,8 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 #define NB_DEGRES     360
 #define TAILLE_TRAME  (8 + NB_DEGRES * 2)
 #define PORT_GUI     8888
-#define SEUIL_ALERTE  400
-#define SEUIL_SORTIE  500
+#define SEUIL_ALERTE  300
+#define SEUIL_SORTIE  400
 #define INTENSITE_MIN  20
 #define SANS_MESURE 65535
 #define TIMEOUT_CMD   500   // ms sans message de l'ESP-01S -> commandes au neutre
@@ -74,6 +89,7 @@ uint16_t sequence = 0;
 uint16_t degreEnCours[NB_DEGRES];   // tour en cours de remplissage (tache LiDAR uniquement)
 uint16_t degrePartage[NB_DEGRES];   // dernier tour complet (lu par tacheComm -> GUI)
 volatile bool alerte = false;
+volatile bool securiteLidar = true;   // false : le LiDAR detecte toujours, mais n'arrete plus le rover
 
 // Commandes : ecrites par le callback ESP-NOW, lues par tacheCmd et tacheI2C
 volatile uint8_t recu[TAILLE_CMD] = {127, 127, 0};   // joystick au centre par defaut
@@ -119,7 +135,7 @@ void evaluerAlerte() {
 
   if (!alerte && minAvant < SEUIL_ALERTE) {
     alerte = true;      // obstacle trop proche : on declenche l'alerte
-    arretUrgence();
+    if (securiteLidar) arretUrgence();   // arret seulement si la securite est active
   }
   else if (alerte && minAvant > SEUIL_SORTIE) alerte = false;   // obstacle eloigne : fin de l'alerte
 
@@ -184,8 +200,16 @@ void reception(const esp_now_recv_info_t *info,
 
   uint32_t maintenant = millis();
 
+  // Joystick tourne de 90 deg vers la droite : on remet les axes dans le repere du rover
+  //   avant  -> Y < 127   |   droite -> X > 127
+  // (si c'est dans le mauvais sens : recu[IDX_X] = yBrut; recu[IDX_Y] = 254 - xBrut;)
+  uint8_t xBrut = min(donnees[IDX_X], (uint8_t)254);   // evite 254 - 255 = 255 en uint8_t
+  uint8_t yBrut = min(donnees[IDX_Y], (uint8_t)254);
+
   portENTER_CRITICAL(&verrouCmd);
-  for (int i = 0; i < TAILLE_CMD; i++) recu[i] = donnees[i];
+  recu[IDX_X]   = 254 - yBrut;   // virage
+  recu[IDX_Y]   = xBrut;         // avant / arriere
+  recu[IDX_BTN] = donnees[IDX_BTN];
   dernierMessage = maintenant;
   portEXIT_CRITICAL(&verrouCmd);
 
@@ -295,7 +319,7 @@ void moteur_move(uint8_t c[3])
   if (abs(direction) < 10) direction = 0;
 
   // Priorite LiDAR : obstacle devant et on veut avancer -> stop. Reculer reste possible.
-  if (alerte && direction < 0) {
+  if (alerte && securiteLidar && direction < 0) {
     arretUrgence();
     return;
   }
@@ -325,6 +349,79 @@ void moteur_move(uint8_t c[3])
 
 // Applique les commandes quand elles arrivent, et remet tout au neutre
 // si l'ESP-01S ne donne plus de nouvelles pendant TIMEOUT_CMD ms.
+// ================== Virage sur place au gyroscope ==================
+// Pivot : un cote en avant, l'autre en arriere. sens = +1 -> droite, -1 -> gauche.
+void moteursPivot(int sens, int pwm) {
+  if (sens > 0) {                                     // droite : roues gauches en avant, droites en arriere
+    digitalWrite(21, HIGH); digitalWrite(17, LOW);    // droite : arriere
+    digitalWrite(22, LOW);  digitalWrite(23, HIGH);   // gauche : avant
+  } else {                                            // gauche : roues droites en avant, gauches en arriere
+    digitalWrite(21, LOW);  digitalWrite(17, HIGH);   // droite : avant
+    digitalWrite(22, HIGH); digitalWrite(23, LOW);    // gauche : arriere
+  }
+  ledcWrite(25, pwm);
+  ledcWrite(26, pwm);
+}
+
+// Tourne de "cible" degres (positif = droite) en suivant capGyro, mis a jour par tacheI2C.
+void faireVirage(float cible) {
+  int sens = (cible > 0) ? 1 : -1;
+  float depart = capGyro;
+  uint32_t t0 = millis();
+  virageEnCours = true;
+  Serial.printf("Virage de %.0f deg\n", cible);
+
+  for (;;) {
+    float reste = cible - (capGyro - depart);         // angle qu'il reste a tourner (signe)
+    if (sens * reste <= TOLERANCE_VIRAGE) break;      // cible atteinte
+
+    // Securites : liaison perdue, virage trop long, ou conducteur qui reprend la main (Y hors zone morte)
+    uint8_t c[TAILLE_CMD];
+    lireCommande(c);
+    if (!liaisonActive() || millis() - t0 > TIMEOUT_VIRAGE || abs((int)c[IDX_Y] - 127) >= 10) {
+      Serial.println("Virage interrompu");
+      break;
+    }
+
+    // Pleine puissance loin de la cible, puis ralentissement progressif pour limiter le depassement
+    float r = fabsf(reste);
+    int pwm = (r >= RALENTI_VIRAGE) ? PWM_VIRAGE_MAX
+            : PWM_VIRAGE_MIN + (int)((PWM_VIRAGE_MAX - PWM_VIRAGE_MIN) * r / RALENTI_VIRAGE);
+    moteursPivot(sens, pwm);
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+
+  arretUrgence();                                     // PWM a 0
+  vTaskDelay(pdMS_TO_TICKS(300));                     // le rover finit de glisser avant la mesure
+  Serial.printf("Virage fini : cible %.0f deg, reel %.1f deg\n", cible, capGyro - depart);
+  virageEnCours = false;
+}
+
+// Detecte l'appui sur BTN1, BTN2 ou BTN3 (front montant) et lance le virage correspondant.
+void tacheVirage(void *param) {
+  Serial.printf("Tache virage sur coeur %d\n", xPortGetCoreID());
+  uint8_t boutonsPrec = 0;
+
+  for (;;) {
+    uint8_t c[TAILLE_CMD];
+    lireCommande(c);
+    uint8_t appui = c[IDX_BTN] & ~boutonsPrec;        // bits qui viennent de passer de 0 a 1
+    boutonsPrec = c[IDX_BTN];
+
+    float cible = 0;
+    if      (appui & (1 << BIT_BTN1)) cible =   90;   // 90 deg a droite
+    else if (appui & (1 << BIT_BTN2)) cible =  -90;   // 90 deg a gauche
+    else if (appui & (1 << BIT_BTN3)) cible =  180;   // demi-tour
+
+    if (cible != 0 && liaisonActive()) {
+      faireVirage(cible);
+      lireCommande(c);
+      boutonsPrec = c[IDX_BTN];                       // ignore les appuis faits pendant le virage
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
 void tacheCmd(void *param) {
   Serial.printf("Tache CMD sur coeur %d\n", xPortGetCoreID());
 
@@ -356,7 +453,15 @@ void tacheCmd(void *param) {
 
       uint8_t c[TAILLE_CMD];
       lireCommande(c);
-      moteur_move(c);
+
+      // BTN0 (front montant) : active / desactive la securite LiDAR
+      uint8_t appui = c[IDX_BTN] & ~precedent[IDX_BTN];
+      if (precedent[IDX_BTN] != 0xFF && (appui & (1 << BIT_SECU))) {
+        securiteLidar = !securiteLidar;
+        Serial.printf("Securite LiDAR : %s\n", securiteLidar ? "ON" : "OFF");
+      }
+
+      if (!virageEnCours) moteur_move(c);   // pendant un virage, c'est tacheVirage qui pilote les moteurs
       if (c[IDX_X] != precedent[IDX_X] || c[IDX_Y] != precedent[IDX_Y] || c[IDX_BTN] != precedent[IDX_BTN]) {
         Serial.printf("X=%3u Y=%3u | BTN=%d SW=%d\n",
                       c[IDX_X], c[IDX_Y],
@@ -380,14 +485,16 @@ void tacheI2C(void *param) {
 
   // Calibration : rover immobile, on mesure la valeur de X au repos pendant 1 s
   Serial.println("Calibration IMU : ne pas bouger le rover...");
-  float somme = 0;
+  float somme = 0, sommeGZ = 0;
   for (int i = 0; i < 100; i++) {
     imuDataGet(&angleIMU, &gyro, &accel, &magn);
-    somme += accel.X;
+    somme   += accel.X;
+    sommeGZ += gyro.Z;
     vTaskDelay(pdMS_TO_TICKS(10));
   }
-  biaisX = somme / 100;
-  Serial.printf("Biais X = %.1f mg\n", biaisX);
+  biaisX  = somme / 100;
+  biaisGZ = sommeGZ / 100;
+  Serial.printf("Biais X = %.1f mg | biais gyro Z = %.2f deg/s\n", biaisX, biaisGZ);
 
   bool oledOK = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADRESSE);
   if (!oledOK) {
@@ -411,13 +518,16 @@ void tacheI2C(void *param) {
       float aX = SENS_X * (accel.X - biaisX) * 9.807f / 1000.0f;   // m/s²
       vitesse += aX * dt;
 
+      // Cap : integration de la vitesse de rotation autour de Z (deg/s -> deg)
+      capGyro += SENS_Z * (gyro.Z - biaisGZ) * dt;
+
       // Rover a l'arret (memes conditions que moteur_move) -> on remet la vitesse a 0
       uint8_t c[TAILLE_CMD];
       lireCommande(c);
       int dy = (int)c[IDX_Y] - 127;
       bool arret = !liaisonActive()
                 || abs(dy) < 10                    // meme zone morte que moteur_move : Y au centre = moteurs coupes
-                || (alerte && dy < -10);
+                || (alerte && securiteLidar && dy < -10);
       if (arret) vitesse = 0;
 
       // Envoi de la vitesse a la telecommande (10 Hz)
@@ -445,6 +555,7 @@ void tacheI2C(void *param) {
       display.printf("X:%3u  Y:%3u\n", c[IDX_X], c[IDX_Y]);
       display.printf("BTN:%d  SW:%d\n", (c[IDX_BTN] >> BIT_BTN) & 1, (c[IDX_BTN] >> BIT_SW) & 1);
       display.printf("V : %d cm/s\n", (int)(vitesse * 100));
+      display.printf("Cap : %d deg%s", (int)capGyro, virageEnCours ? " VIRAGE" : "");
       display.display();
     }
 
@@ -484,6 +595,7 @@ void setup() {
   xTaskCreatePinnedToCore(tacheComm,  "comm",  8192, NULL, 1, NULL, 0);
   xTaskCreatePinnedToCore(tacheCmd,   "cmd",   4096, NULL, 1, NULL, 0);
   xTaskCreatePinnedToCore(tacheI2C,   "i2c",   4096, NULL, 1, NULL, 0);
+  xTaskCreatePinnedToCore(tacheVirage,"virage",4096, NULL, 1, NULL, 0);   // pilotage de la voiture : coeur 0
 
   //1 TICK = 1 MS
 }
