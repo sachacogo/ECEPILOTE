@@ -1,7 +1,17 @@
 # ECE Pilote
 
+[![Project Video](https://img.shields.io/badge/Watch%20the-Video-FF0000?style=for-the-badge&logo=youtube)](https://www.youtube.com/shorts/O5lwaRJpOnA)
+
 A rover driven by a remote control built on a **custom PCB**, with an **ESP-NOW** radio link,
 **LiDAR-based emergency stop (360°)** and **automatic gyroscope-guided turns**.
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/rover_piste.gif" height="360" alt="The rover driven on a track"><br><sub>Driving on the track</sub></td>
+    <td align="center"><img src="docs/manette.jpg" height="360" alt="Remote control: custom PCB in its 3D-printed wheel"><br><sub>Remote: custom PCB in its 3D-printed wheel</sub></td>
+    <td align="center"><img src="docs/rover_alerte.jpg" height="360" alt="LiDAR alert: the rover stops in front of an obstacle"><br><sub>LiDAR alert: red LED on the remote</sub></td>
+  </tr>
+</table>
 
 ## My role
 
@@ -22,8 +32,6 @@ IMU · oscilloscope testing
 
 ING4 Embedded Systems engineering project, ECE Paris, 2026, team of three.
 Full report (61 pages): [`docs/rapport_projet.pdf`](docs/rapport_projet.pdf).
-
-<!-- Add a photo of the remote and the rover here, for example: ![ECE Pilote](docs/rover.jpg) -->
 
 ## Architecture
 
