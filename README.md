@@ -1,124 +1,122 @@
 # ECE Pilote
 
-Rover télécommandé par une manette sur **PCB maison**, avec liaison radio **ESP-NOW**,
-**arrêt d'urgence par LiDAR 360°** et **virages automatiques au gyroscope**.
+A rover driven by a remote control built on a **custom PCB**, with an **ESP-NOW** radio link,
+**LiDAR-based emergency stop (360°)** and **automatic gyroscope-guided turns**.
 
-## Mon rôle
+## My role
 
-**J'ai développé l'ensemble du logiciel embarqué du projet**, sur trois microcontrôleurs qui
-communiquent entre eux :
+**I developed all the embedded software of the project**, on three microcontrollers that talk to
+each other:
 
-- **Manette (ATmega328P)** : joystick et boutons, écran OLED, buzzer, LED RGB, watchdog, et le
-  protocole de trames vers le pont radio.
-- **Pont radio (ESP-01S)** : passerelle UART ↔ ESP-NOW dans les deux sens.
-- **Rover (ESP32, FreeRTOS)** : commande des moteurs, lecture du LiDAR et arrêt d'urgence, estimation
-  de la vitesse et virages précis grâce à l'IMU, liaison Wi-Fi vers le PC. Cinq tâches réparties
-  sur les deux cœurs.
+- **Remote control (ATmega328P)**: joystick and buttons, OLED screen, buzzer, RGB LED, watchdog,
+  and the frame protocol towards the radio bridge.
+- **Radio bridge (ESP-01S)**: UART ↔ ESP-NOW gateway in both directions.
+- **Rover (ESP32, FreeRTOS)**: motor control, LiDAR reading and emergency stop, speed estimation and
+  precise turns with the IMU, Wi-Fi link to the PC. Five tasks spread over the two cores.
 
-**Résultats mesurés** : arrêt à 27,5 cm d'un obstacle sans le toucher · distance LiDAR juste à 2 mm
-près · vitesse à 3 % près · virages à moins de 2,5° de la cible.
+**Measured results**: stops 27.5 cm from an obstacle without touching it · LiDAR distance accurate
+to 2 mm · speed within 3 % · turns within 2.5° of the target.
 
-**Compétences** : C/C++ embarqué · ATmega328P · ESP32 et FreeRTOS · ESP-NOW, UART, I²C, UDP ·
-LiDAR · IMU · tests à l'oscilloscope
+**Skills**: embedded C/C++ · ATmega328P · ESP32 and FreeRTOS · ESP-NOW, UART, I²C, UDP · LiDAR ·
+IMU · oscilloscope testing
 
-Projet technique ING4 Systèmes embarqués, ECE Paris, 2026, en équipe de trois.
-Rapport complet (61 pages, en anglais) : [`docs/rapport_projet.pdf`](docs/rapport_projet.pdf).
+ING4 Embedded Systems engineering project, ECE Paris, 2026, team of three.
+Full report (61 pages): [`docs/rapport_projet.pdf`](docs/rapport_projet.pdf).
 
-<!-- Photo de la manette et du rover à ajouter ici, par exemple : ![ECE Pilote](docs/rover.jpg) -->
+<!-- Add a photo of the remote and the rover here, for example: ![ECE Pilote](docs/rover.jpg) -->
 
 ## Architecture
 
 ```
- MANETTE (PCB maison)                                  ROVER (Waveshare WAVE ROVER, ESP32)
+ REMOTE (custom PCB)                                   ROVER (Waveshare WAVE ROVER, ESP32)
  ┌──────────────────────┐   UART    ┌──────────┐ ESP-NOW ┌──────────────────────────────────┐
- │ ATmega328P           │  9600 Bd  │ ESP-01S  │ ──────> │ ESP32 · FreeRTOS, 5 tâches       │
- │ joystick, 4 boutons  │ ────────> │ (pont    │         │ moteurs, LiDAR 360°, IMU, OLED   │
- │ OLED 128×64, buzzer, │ <──────── │  radio)  │ <────── │                                  │
- │ LED RGB, watchdog    │           └──────────┘ retour  └───────────────┬──────────────────┘
- └──────────────────────┘                                                │ Wi-Fi (point d'accès)
+ │ ATmega328P           │  9600 Bd  │ ESP-01S  │ ──────> │ ESP32 · FreeRTOS, 5 tasks        │
+ │ joystick, 4 buttons  │ ────────> │ (radio   │         │ motors, 360° LiDAR, IMU, OLED    │
+ │ OLED 128×64, buzzer, │ <──────── │  bridge) │ <────── │                                  │
+ │ RGB LED, watchdog    │           └──────────┘ return  └───────────────┬──────────────────┘
+ └──────────────────────┘                                                │ Wi-Fi (access point)
                                                                          │ UDP, port 8888
                                                                  ┌───────▼────────┐
-                                                                 │ PC : vue LiDAR │
+                                                                 │ PC: LiDAR view │
                                                                  └────────────────┘
 ```
 
-- **Aller** (toutes les 20 ms) : position du joystick et état des boutons, en trames de 4 octets
-  `0xFF, x, y, boutons`.
-- **Retour** : vitesse du rover, force du signal (RSSI) et alerte d'obstacle, affichés sur l'écran de
-  la manette. La LED passe au vert quand la liaison est active, au rouge en cas d'obstacle, et le
-  buzzer bipe au début de chaque alerte.
+- **Uplink** (every 20 ms): joystick position and button state, in 4-byte frames
+  `0xFF, x, y, buttons`.
+- **Downlink**: rover speed, signal strength (RSSI) and obstacle alert, shown on the remote's screen.
+  The LED turns green when the link is up and red when there is an obstacle, and the buzzer beeps at
+  the start of each alert.
 
-## Fonctionnalités
+## Features
 
-**Manette**
-- PCB conçu par l'équipe autour d'un ATmega328P (schéma et routage sous KiCad, soudure), avec
-  joystick, quatre boutons, écran OLED, buzzer et LED RGB. L'ATmega est programmé directement en
+**Remote control**
+- PCB designed by the team around an ATmega328P (schematic and routing in KiCad, soldering), with
+  joystick, four buttons, OLED screen, buzzer and RGB LED. The ATmega is programmed directly over
   ISP.
-- Bonus : un volant imprimé en 3D autour de la manette.
-- Watchdog de 500 ms : la manette redémarre seule si le programme se bloque.
-- Une valeur périmée n'est jamais affichée : sans trame depuis 500 ms, l'écran indique `--`.
+- Bonus: a 3D-printed steering wheel around the remote.
+- 500 ms watchdog: the remote restarts by itself if the program hangs.
+- A stale value is never displayed: with no frame for 500 ms, the screen shows `--`.
 
 **Rover**
-- **Arrêt d'urgence LiDAR** : un cône de ±20° devant le rover est surveillé à chaque tour. Sous
-  30 cm, la marche avant est bloquée mais la marche arrière reste possible. Un seuil de sortie à
-  40 cm évite les oscillations. Un bouton désactive cette sécurité.
-- **Virages précis au gyroscope** : 90° à droite, 90° à gauche ou demi-tour d'un appui. Le rover
-  ralentit près de la cible pour limiter le dépassement, et le virage s'interrompt si la liaison est
-  perdue ou si le conducteur reprend la main.
-- **Sécurité de liaison** : sans commande depuis 500 ms, les moteurs reviennent au neutre.
-- **Estimation de la vitesse** par intégration de l'accéléromètre, avec correction du biais au repos.
-- **Multitâche FreeRTOS** sur les deux cœurs de l'ESP32 : lecture du LiDAR seule sur un cœur ;
-  communication, commandes, capteurs et virages sur l'autre. Les données partagées sont protégées par
-  des sections critiques.
-- Une seule radio pour deux liaisons : le point d'accès Wi-Fi du PC et ESP-NOW partagent le canal 1.
+- **LiDAR emergency stop**: a ±20° cone in front of the rover is checked on every turn of the LiDAR.
+  Below 30 cm, going forward is blocked but reversing still works. An exit threshold at 40 cm
+  prevents oscillation. A button turns this safety off.
+- **Precise gyroscope turns**: 90° right, 90° left or a U-turn at the push of a button. The rover
+  slows down near the target to limit overshoot, and the turn stops if the link is lost or the
+  driver takes back control.
+- **Link safety**: with no command for 500 ms, the motors go back to neutral.
+- **Speed estimation** by integrating the accelerometer, with bias correction at rest.
+- **FreeRTOS multitasking** on both ESP32 cores: LiDAR reading alone on one core; communication,
+  commands, sensors and turns on the other. Shared data is protected by critical sections.
+- One radio for two links: the PC's Wi-Fi access point and ESP-NOW share channel 1.
 
-**Vue LiDAR sur PC** (`gui_lidar.py`)
-- Radar en temps réel, avec le cône de sécurité, l'alerte et cinq échelles de 1 à 12 m.
+**LiDAR view on PC** (`gui_lidar.py`)
+- Real-time radar with the safety cone, the alert and five ranges from 1 to 12 m.
 
-## Résultats des tests
+## Test results
 
-Chaque exigence a été vérifiée avec un protocole et un critère chiffré (détail dans le rapport).
+Each requirement was checked with a test protocol and a quantified criterion (details in the report).
 
-| Test | Résultat |
+| Test | Result |
 |---|---|
-| Arrêt d'urgence LiDAR (seuil 30 cm) | Arrêt à 27,5 cm, sans toucher l'obstacle ; la marche arrière reste possible |
-| Distance LiDAR contre mètre ruban | Écart de 2 mm au plus (critère : 10 mm) |
-| Vitesse estimée par l'IMU | À 3 % de la vitesse réelle |
-| Virages automatiques au gyroscope | Erreur de 1,5° (90° droite), 2,4° (90° gauche), 1,2° (demi-tour) |
-| Liaison UART manette (oscilloscope) | 9 600 bit/s, une trame toutes les 20 ms, trames décodées correctement |
-| Écran OLED | I²C à 400 kHz, rafraîchi toutes les 100 ms |
-| Répartition sur les cœurs de l'ESP32 | LiDAR seul sur le cœur 1, pilotage et Wi-Fi sur le cœur 0 |
+| LiDAR emergency stop (30 cm threshold) | Stops at 27.5 cm without touching the obstacle; reversing still works |
+| LiDAR distance vs tape measure | Error of 2 mm at most (criterion: 10 mm) |
+| Speed estimated by the IMU | Within 3 % of the real speed |
+| Automatic gyroscope turns | Error of 1.5° (90° right), 2.4° (90° left), 1.2° (U-turn) |
+| Remote UART link (oscilloscope) | 9,600 bit/s, one frame every 20 ms, frames decoded correctly |
+| OLED screen | I²C at 400 kHz, refreshed every 100 ms |
+| ESP32 core allocation | LiDAR alone on core 1, driving and Wi-Fi on core 0 |
 
-## Contenu du dépôt
+## Repository content
 
-| Dossier | Rôle |
+| Folder | Role |
 |---|---|
-| `main/control/` | Programme de la manette (ATmega328P) |
-| `main/bridge/` | Pont UART ↔ ESP-NOW (ESP-01S) |
-| `main/rover/` | Programme du rover (ESP32) et pilotes de l'IMU |
-| `gui_lidar.py` | Visualisation LiDAR sur PC (Python, tkinter) |
-| `get_mac_esp32/` | Utilitaire : affiche l'adresse MAC d'une carte, à recopier dans le code |
-| `debug/` | Programmes de mise au point de chaque carte |
-| `docs/` | Rapport de projet |
+| `main/control/` | Remote control program (ATmega328P) |
+| `main/bridge/` | UART ↔ ESP-NOW bridge (ESP-01S) |
+| `main/rover/` | Rover program (ESP32) and IMU drivers |
+| `gui_lidar.py` | LiDAR visualisation on PC (Python, tkinter) |
+| `get_mac_esp32/` | Utility: prints a board's MAC address, to copy into the code |
+| `debug/` | Bring-up programs for each board |
+| `docs/` | Project report |
 
-## Mise en route
+## Getting started
 
-1. Téléverser `get_mac_esp32` sur l'ESP32 et sur l'ESP-01S, puis reporter les adresses MAC dans
-   `bridge.ino` et `rover.ino`.
-2. Copier `main/rover/secrets.example.h` en `main/rover/secrets.h` et choisir un mot de passe Wi-Fi.
-3. Téléverser `control.ino` sur la manette, `bridge.ino` sur l'ESP-01S et `rover.ino` sur l'ESP32.
-   Bibliothèques Arduino : Adafruit GFX et Adafruit SSD1306.
-4. Pour la vue LiDAR, connecter le PC au Wi-Fi `ECEPILOT`, puis lancer `python gui_lidar.py`.
+1. Upload `get_mac_esp32` to the ESP32 and to the ESP-01S, then copy the MAC addresses into
+   `bridge.ino` and `rover.ino`.
+2. Copy `main/rover/secrets.example.h` to `main/rover/secrets.h` and choose a Wi-Fi password.
+3. Upload `control.ino` to the remote, `bridge.ino` to the ESP-01S and `rover.ino` to the ESP32.
+   Arduino libraries: Adafruit GFX and Adafruit SSD1306.
+4. For the LiDAR view, connect the PC to the `ECEPILOT` Wi-Fi network, then run `python gui_lidar.py`.
 
-## Équipe
+## Team
 
-- **Sacha Cogo** : tout le logiciel embarqué (manette, pont radio, rover)
-- **Nathan Dabi** : visualisation LiDAR sur PC
-- **Alexandre Loyer-Adnet** : PCB et modélisation 3D de la manette
+- **Sacha Cogo**: all the embedded software (remote control, radio bridge, rover)
+- **Nathan Dabi**: LiDAR visualisation on PC
+- **Alexandre Loyer-Adnet**: PCB and 3D design of the remote control
 
-## Crédits et licences
+## Credits and licences
 
-Les pilotes de l'IMU sont repris tels quels :
-- `QMI8658.*` et `IMU.*`, fournis avec le WAVE ROVER de Waveshare, sous licence GPLv3
-  (`main/rover/LICENSE_GPLv3.txt`) ;
-- `AK09918.*`, de Seeed Technology, sous licence MIT (voir l'en-tête des fichiers).
+The IMU drivers are used as is:
+- `QMI8658.*` and `IMU.*`, supplied with the Waveshare WAVE ROVER, under the GPLv3 licence
+  (`main/rover/LICENSE_GPLv3.txt`);
+- `AK09918.*`, by Seeed Technology, under the MIT licence (see the file headers).
