@@ -128,3 +128,8 @@ The IMU drivers are used as is:
 - `QMI8658.*` and `IMU.*`, supplied with the Waveshare WAVE ROVER, under the GPLv3 licence
   (`main/rover/LICENSE_GPLv3.txt`);
 - `AK09918.*`, by Seeed Technology, under the MIT licence (see the file headers).
+
+## License
+
+GPLv3, see [`LICENSE`](LICENSE), because the rover firmware includes the GPLv3 IMU drivers
+from Waveshare. Copyright (c) 2026 Sacha COGO, Nathan Dabi, Alexandre Loyer-Adnet.
